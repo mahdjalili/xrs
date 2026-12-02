@@ -65,6 +65,21 @@ pub struct Subscription {
     pub url: String,
     pub updated_at: u64,
     pub node_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<SubscriptionUsage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubscriptionUsage {
+    pub used_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    pub expiry: Option<SubscriptionExpiry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubscriptionExpiry {
+    Unlimited,
+    At { unix: u64, first_seen_at: u64 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

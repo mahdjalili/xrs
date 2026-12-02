@@ -1,4 +1,4 @@
-use crate::model::{AppConfig, ProxyNode, RouteRule, Subscription};
+use crate::model::{AppConfig, ProxyNode, RouteRule, Subscription, SubscriptionExpiry, SubscriptionUsage};
 use crate::parser::{parse_link, parse_subscription_text};
 use std::collections::HashMap;
 use std::fs;
@@ -160,8 +160,8 @@ pub fn add_subscription(cfg: &mut AppConfig, url: &str, name_opt: Option<&str>) 
     let id = format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis());
     let name = name_opt.unwrap_or("Subscription").to_string();
 
-    let fetched = fetch_subscription(url)?;
-    let parsed_nodes = parse_subscription_text(&fetched, &id);
+    let (body, usage) = fetch_subscription(url, None)?;
+    let parsed_nodes = parse_subscription_text(&body, &id);
     let count = parsed_nodes.len();
 
     let sub = Subscription {
@@ -170,6 +170,7 @@ pub fn add_subscription(cfg: &mut AppConfig, url: &str, name_opt: Option<&str>) 
         url: url.to_string(),
         updated_at: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
         node_count: count,
+        usage,
     };
 
     cfg.subscriptions.push(sub.clone());
@@ -197,14 +198,16 @@ pub fn update_all_subscriptions(cfg: &mut AppConfig) -> Vec<(String, Result<usiz
         .collect();
 
     for sub in &mut cfg.subscriptions {
-        match fetch_subscription(&sub.url) {
-            Ok(body) => {
+        let previous_expiry = sub.usage.as_ref().and_then(|usage| usage.expiry);
+        match fetch_subscription(&sub.url, previous_expiry) {
+            Ok((body, usage)) => {
                 let mut parsed = parse_subscription_text(&body, &sub.id);
                 for node in &mut parsed {
                     node.ping_ms = old_pings.get(&node.raw_link).copied();
                 }
                 let count = parsed.len();
                 sub.node_count = count;
+                sub.usage = usage;
                 sub.updated_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
 
                 // Remove existing nodes for this subscription
@@ -236,18 +239,60 @@ fn relocate_node(nodes: &[ProxyNode], prev: &ProxyNode) -> Option<String> {
         .or_else(|| by(&|n| n.name == prev.name))
 }
 
-fn fetch_subscription(url: &str) -> Result<String, String> {
+fn fetch_subscription(
+    url: &str,
+    previous_expiry: Option<SubscriptionExpiry>,
+) -> Result<(String, Option<SubscriptionUsage>), String> {
     let resp = ureq::get(url)
         .header("User-Agent", concat!("xrs/", env!("CARGO_PKG_VERSION"), " (v2rayN; Clash)"))
         .call()
         .map_err(|e| format!("Failed to download subscription: {e}"))?;
 
+    let usage = resp.headers().get("subscription-userinfo")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+            parse_subscription_usage(value, now, previous_expiry)
+        });
     let body = resp
         .into_body()
         .read_to_string()
         .map_err(|e| format!("Failed to read response: {e}"))?;
 
-    Ok(body)
+    Ok((body, usage))
+}
+
+fn parse_subscription_usage(
+    value: &str,
+    now: u64,
+    previous_expiry: Option<SubscriptionExpiry>,
+) -> Option<SubscriptionUsage> {
+    let (mut upload, mut download, mut total_bytes, mut expire) = (None, None, None, None);
+    for (key, value) in value.split(';').filter_map(|field| field.split_once('=')) {
+        let field = match key.trim().to_ascii_lowercase().as_str() {
+            "upload" => &mut upload,
+            "download" => &mut download,
+            "total" => &mut total_bytes,
+            "expire" => &mut expire,
+            _ => continue,
+        };
+        if let Ok(value) = value.trim().parse::<u64>() {
+            *field = Some(value);
+        }
+    }
+
+    let used_bytes = upload.zip(download).map(|(up, down)| up.saturating_add(down));
+    let expiry = expire.map(|unix| match (unix, previous_expiry) {
+        (0, _) => SubscriptionExpiry::Unlimited,
+        (_, Some(previous @ SubscriptionExpiry::At { unix: previous_unix, .. }))
+            if previous_unix == unix => previous,
+        _ => SubscriptionExpiry::At { unix, first_seen_at: now },
+    });
+    (used_bytes.is_some() || total_bytes.is_some() || expiry.is_some()).then_some(SubscriptionUsage {
+        used_bytes,
+        total_bytes,
+        expiry,
+    })
 }
 
 pub fn add_route_rule(cfg: &mut AppConfig, rule: RouteRule) -> Result<(), String> {
@@ -343,6 +388,35 @@ mod tests {
     }
 
     #[test]
+    fn subscription_usage_keeps_the_first_sync_until_expiry_changes() {
+        let usage = parse_subscription_usage("upload=0; Download = 50; total=100; expire=300", 100, None)
+            .expect("usage");
+        assert_eq!(usage.used_bytes, Some(50));
+        assert_eq!(usage.total_bytes, Some(100));
+        assert_eq!(usage.expiry, Some(SubscriptionExpiry::At { unix: 300, first_seen_at: 100 }));
+
+        let refreshed = parse_subscription_usage("expire=300", 150, usage.expiry).expect("usage");
+        assert_eq!(refreshed.expiry, usage.expiry);
+        let renewed = parse_subscription_usage("expire=500", 200, refreshed.expiry).expect("usage");
+        assert_eq!(renewed.expiry, Some(SubscriptionExpiry::At { unix: 500, first_seen_at: 200 }));
+    }
+
+    #[test]
+    fn subscription_usage_distinguishes_zero_limits_from_missing_fields() {
+        let usage = parse_subscription_usage("upload=2; download=8; total=0; expire=0", 10, None)
+            .expect("usage");
+        assert_eq!(usage.used_bytes, Some(10));
+        assert_eq!(usage.total_bytes, Some(0));
+        assert_eq!(usage.expiry, Some(SubscriptionExpiry::Unlimited));
+
+        let partial = parse_subscription_usage("upload=2; download=bad; total=10", 10, None)
+            .expect("usage");
+        assert_eq!(partial.used_bytes, None);
+        assert_eq!(partial.expiry, None);
+        assert!(parse_subscription_usage("expire=-1; unknown=1", 10, None).is_none());
+    }
+
+    #[test]
     fn partial_config_keeps_nodes_and_defaults_the_rest() {
         let cfg: AppConfig = serde_json::from_str(r#"{"nodes": [], "active_node_id": "x"}"#).expect("parse");
         assert_eq!(cfg.active_node_id.as_deref(), Some("x"));
@@ -351,11 +425,16 @@ mod tests {
         assert_eq!(cfg.dns, crate::model::DnsConfig::default());
         let original = node("vless://u@fi.example.net:443#FI1");
         let cfg: AppConfig = serde_json::from_value(serde_json::json!({
-            "nodes": [original], "active_node_id": "x", "inbounds": { "socks_port": 12345 }
+            "nodes": [original], "active_node_id": "x", "inbounds": { "socks_port": 12345 },
+            "subscriptions": [{
+                "id": "s", "name": "Example", "url": "https://sub.example.net",
+                "updated_at": 1, "node_count": 1
+            }]
         })).expect("old config");
         assert_eq!(cfg.nodes.len(), 1);
         assert_eq!(cfg.nodes[0].server, "fi.example.net");
         assert_eq!(cfg.inbounds.socks_port, 12345);
         assert_eq!(cfg.dns, crate::model::DnsConfig::default());
+        assert!(cfg.subscriptions[0].usage.is_none());
     }
 }

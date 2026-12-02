@@ -1,5 +1,5 @@
 use super::app::{App, Latency, LinkKind, Overlay, SortMode, Tab, ToastLevel, detect_link};
-use crate::model::Subscription;
+use crate::model::{SubscriptionExpiry, SubscriptionUsage};
 use crate::uri::Uri;
 use crate::theme::Theme;
 use ratatui::{
@@ -517,22 +517,37 @@ fn render_subs(f: &mut Frame, app: &mut App, area: Rect, p: &Palette) {
         .panel("Subscriptions")
         .title_bottom(position_label(app.subs.selected(), subs.len(), subs.len(), p));
     let wide = area.width >= 90;
+    let show_updated = area.width >= 72;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let rows: Vec<Row> = subs
         .iter()
         .map(|s| {
             let mut cells = vec![
                 Cell::from(Span::styled(s.name.clone(), Style::new().fg(p.fg))),
                 Cell::from(Span::styled(s.node_count.to_string(), Style::new().fg(p.accent))),
-                Cell::from(Span::styled(relative_time(s.updated_at), Style::new().fg(p.muted))),
+                Cell::from(subscription_traffic(s.usage.as_ref(), p)),
+                Cell::from(subscription_time(s.usage.as_ref().and_then(|u| u.expiry), now, p)),
             ];
+            if show_updated {
+                cells.push(Cell::from(Span::styled(relative_time(s.updated_at), Style::new().fg(p.muted))));
+            }
             if wide {
                 cells.push(Cell::from(Span::styled(host_of(&s.url), Style::new().fg(p.muted))));
             }
             Row::new(cells)
         })
         .collect();
-    let mut header = vec!["Name", "Servers", "Updated"];
-    let mut widths = vec![Constraint::Fill(1), Constraint::Length(7), Constraint::Length(10)];
+    let mut header = vec!["Name", "Servers", "Traffic", "Time left"];
+    let mut widths = vec![
+        Constraint::Fill(1),
+        Constraint::Length(7),
+        Constraint::Length(12),
+        Constraint::Length(16),
+    ];
+    if show_updated {
+        header.push("Updated");
+        widths.push(Constraint::Length(10));
+    }
     if wide {
         header.push("Source");
         widths.push(Constraint::Fill(1));
@@ -555,6 +570,70 @@ fn render_subs(f: &mut Frame, app: &mut App, area: Rect, p: &Palette) {
         rows,
         Some(empty),
     );
+}
+
+fn subscription_traffic(usage: Option<&SubscriptionUsage>, p: &Palette) -> Line<'static> {
+    let Some((usage, used)) = usage.and_then(|u| u.used_bytes.map(|used| (u, used))) else {
+        return Line::from("—").fg(p.faint);
+    };
+    match usage.total_bytes {
+        Some(quota) if quota > 0 => {
+            let ratio = used.min(quota) as f64 / quota as f64;
+            let label = if used > quota { ">100%".into() } else { format!("{:.0}%", ratio * 100.0) };
+            usage_bar(ratio, label, if used >= quota { p.err } else { p.accent }, p)
+        }
+        _ => Line::from(traffic_size(used)).fg(p.fg),
+    }
+}
+
+fn subscription_time(expiry: Option<SubscriptionExpiry>, now: u64, p: &Palette) -> Line<'static> {
+    match expiry {
+        None => Line::from("—").fg(p.faint),
+        Some(SubscriptionExpiry::Unlimited) => Line::from("No expiry").fg(p.muted),
+        Some(SubscriptionExpiry::At { unix, first_seen_at }) => {
+            let left = unix.saturating_sub(now);
+            let window = unix.saturating_sub(first_seen_at).max(1);
+            let ratio = left.min(window) as f64 / window as f64;
+            let color = if left == 0 { p.err } else { p.info };
+            usage_bar(ratio, time_left(left), color, p)
+        }
+    }
+}
+
+fn usage_bar(ratio: f64, label: String, color: Color, p: &Palette) -> Line<'static> {
+    const WIDTH: usize = 5;
+    let filled = (ratio * WIDTH as f64).round() as usize;
+    Line::from(vec![
+        Span::styled("━".repeat(filled), Style::new().fg(color)),
+        Span::styled("─".repeat(WIDTH - filled), Style::new().fg(p.faint)),
+        Span::styled(format!(" {label}"), Style::new().fg(color)),
+    ])
+}
+
+fn traffic_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut size = bytes as f64 / 1024.0;
+    let mut unit = "KiB";
+    for next in ["MiB", "GiB", "TiB", "PiB", "EiB"] {
+        if size < 1024.0 {
+            break;
+        }
+        size /= 1024.0;
+        unit = next;
+    }
+    format!("{size:.2} {unit}")
+}
+
+fn time_left(seconds: u64) -> String {
+    match seconds {
+        0 => "Expired".into(),
+        1..=59 => format!("{seconds}s"),
+        60..=3_599 => format!("{}m", seconds / 60),
+        3_600..=86_399 => format!("{}h", seconds / 3_600),
+        _ => format!("{}d", seconds / 86_400),
+    }
 }
 
 // ----- details panes -------------------------------------------------------
@@ -679,20 +758,32 @@ fn rule_section(lines: &mut Vec<Line<'_>>, title: &'static str, color: Color, li
 }
 
 fn render_sub_details(f: &mut Frame, app: &App, area: Rect, p: &Palette) {
-    let Some(s): Option<&Subscription> = app.subs.selected().and_then(|i| app.cfg.subscriptions.get(i)) else {
+    let Some(s) = app.subs.selected().and_then(|i| app.cfg.subscriptions.get(i)) else {
         f.render_widget(details_block(p), area);
         return;
     };
     let fg = Style::new().fg(p.fg);
-    let lines = vec![
+    let mut lines = vec![
         Line::from(s.name.clone()).fg(p.bright).bold(),
         Line::default(),
         kv("Servers", s.node_count.to_string(), fg, p),
         kv("Updated", relative_time(s.updated_at), fg, p),
+    ];
+    if let Some(usage) = &s.usage {
+        let traffic = match (usage.used_bytes, usage.total_bytes) {
+            (Some(used), Some(0)) => format!("{} · no quota", traffic_size(used)),
+            (Some(used), Some(quota)) => format!("{} / {}", traffic_size(used), traffic_size(quota)),
+            (Some(used), None) => traffic_size(used),
+            (None, Some(quota)) if quota > 0 => format!("— / {}", traffic_size(quota)),
+            _ => "—".into(),
+        };
+        lines.push(kv("Traffic", traffic, fg, p));
+    }
+    lines.extend([
         Line::default(),
         Line::from("URL").fg(p.muted),
         Line::from(redact_url(&s.url)).fg(p.fg),
-    ];
+    ]);
     f.render_widget(
         Paragraph::new(lines).block(details_block(p)).wrap(Wrap { trim: false }),
         area,
@@ -1052,6 +1143,39 @@ mod tests {
         assert!(screen.contains("Details"));
         assert!(screen.contains("a.example.com:443"));
         assert!(screen.contains("42 ms"));
+    }
+
+    #[test]
+    fn subscription_table_shows_usage_in_a_narrow_terminal() {
+        let mut app = app(Vec::new());
+        app.tab = Tab::Subscriptions;
+        app.cfg.subscriptions.push(crate::model::Subscription {
+            id: "s".into(),
+            name: "Example".into(),
+            url: "https://sub.example.net".into(),
+            updated_at: 0,
+            node_count: 1,
+            usage: Some(SubscriptionUsage {
+                used_bytes: Some(1024),
+                total_bytes: Some(4096),
+                expiry: Some(SubscriptionExpiry::At { unix: 1, first_seen_at: 0 }),
+            }),
+        });
+        app.subs.select(Some(0));
+        let screen = draw(&mut app, 60, 14);
+        assert!(screen.contains("Traffic"));
+        assert!(screen.contains("Time left"));
+        assert!(screen.contains("━──── 25%"));
+        assert!(screen.contains("───── Expired"));
+        let screen = draw(&mut app, 150, 30);
+        assert!(screen.contains("1.00 KiB / 4.00 KiB"));
+
+        let usage = app.cfg.subscriptions[0].usage.as_mut().unwrap();
+        usage.total_bytes = Some(0);
+        usage.expiry = Some(SubscriptionExpiry::Unlimited);
+        let screen = draw(&mut app, 60, 14);
+        assert!(screen.contains("1.00 KiB"));
+        assert!(screen.contains("No expiry"));
     }
 
     #[test]
